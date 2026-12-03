@@ -172,8 +172,14 @@ function CockpitLayout({ session }) {
               <div style={{ fontSize: 15, color: TOKENS.textDim, fontWeight: 600 }}>%</div>
             </div>
           </div>
-          <div style={{ fontSize: 15, color: TOKENS.textFaint }}>
-            D+ <span style={{ fontSize: 17, color: TOKENS.elev, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>{Math.round(session.elevGain)}m</span>
+          {/* Fixed 18px row (same as the other panels' footers) so the big
+              D+ value overflows upward instead of shifting the incline number. */}
+          <div style={{ height: 18, display: 'flex', alignItems: 'flex-end' }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, lineHeight: 1, color: TOKENS.textFaint }}>
+              <span style={{ fontSize: 18, fontWeight: 600 }}>D+</span>
+              <span style={{ fontSize: 30, color: TOKENS.elev, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>{Math.round(session.elevGain)}</span>
+              <span style={{ fontSize: 15, color: TOKENS.textDim, fontWeight: 600 }}>m</span>
+            </div>
           </div>
         </Panel>
       </div>
