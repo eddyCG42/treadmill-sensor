@@ -166,3 +166,51 @@ Body: `{"action": "<name>", "args": {...}}`. All actions return `{ok: true}` or 
 | `cad_threshold_delta` / `cad_refract_delta` | `{delta}` | tune the Feather fallback detector |
 | `feather_diag` | — | dump Feather `STATUS`/`DIAG`/`CFG_DUMP` to the logs |
 | `retry_strava` | — | force a Strava upload-queue drain |
+
+## VO2 mask (v13)
+
+The mask module (ESP32-S3 in the mixing chamber at the treadmill) is plugged
+into the Pi over USB and prints **one JSON line per second**; the ESP32 does all
+the gas-exchange maths, the Pi only records and displays. Protocol, commands
+and field ranges: top of `../treadmill_vo2.py` and the firmware's
+`mask/PROTOCOL.md`. The Pi sends `PING` every 10 s (otherwise the mask starts
+its stand-alone Wi-Fi after 60 s), `time`/`mass` on connect, and
+`start`/`stop`/`mark palier N` so the mask's own recording matches the run. The Feather lookup skips the
+Espressif VID (0x303A) so the two USB devices can never be swapped.
+
+- **CSV**: every run gains `stage, ve, vo2, vco2, rer, feo2, feco2, rf`
+  (blank when the mask is off). TCX/FIT export and Strava are unchanged.
+- **Graded test**: idle screen → `VO₂` → *Démarrer le test*. Free warm-up
+  (`vo2_test_warmup_s`, 300 s), then 1-minute stages from 8 km/h, +0.5 km/h,
+  1 % grade (all in `~/treadmill_config.json`). The Pi does not drive the belt:
+  the run screen shows the speed to set, the countdown and turns red when the
+  belt is off target. Finish with PAUSE → STOP → SAUVER.
+- **Casual tracking**: a normal START with the mask on. Steady stretches
+  (≥ 3 min at constant speed) give VO2, HR and running economy (mL/kg/km).
+- **Analysis** (after Save, background thread, < 1 s): VO2max = best 30 s,
+  criteria (plateau < 2.1 mL/kg/min, HR ≥ HRmax − 10, RER ≥ 1.10), SV1/SV2
+  (V-slope + VE/VCO2, or VE/VO2 breakpoints without CO2), 3 HR zones, ACSM
+  cross-check. Saved to `~/treadmill_logs/vo2_<run>.json` and appended to
+  `vo2_history.jsonl`.
+- **Live leak watch**: mask leak flag, or VO2 < 75 % of the ACSM prediction for
+  60 s at ≥ 7 km/h.
+- **Nolio** (optional): create an API key in Nolio (Settings > Personal
+  application, scopes `metrics:read metrics:write`) and save
+  `{"token": "nolio_sk_..."}` to `~/nolio_config.json` (chmod 600). The Pi
+  reads weight / HRmax / resting HR at boot and every 6 h. After a maximal
+  test, the result screen asks before writing the VO2MAX metric: nothing is
+  sent without a tap on *ENVOYER*, one value at a time.
+- **Without the mask**: `python3 ../vo2_mask_sim.py` sends simulated data over
+  UDP; set `"vo2_udp_port": 5005` in the config to listen for it.
+- **Tests**: `cd .. && python3 -m unittest discover -s tests -v`.
+
+| endpoint / action | effect |
+|---|---|
+| `GET /api/state` → `vo2` | live values, protocol, alert, last result summary, Nolio prompt |
+| `GET /api/vo2/result` | last full analysis (with the 10 s chart series) |
+| `GET /api/vo2/history` | last 50 VO2 sessions |
+| `GET /api/vo2/csv?name=run_….csv` | download a run CSV (iPad archive) |
+| `vo2_start_test` | start a run in graded-test mode (mask must be connected) |
+| `vo2_cal_o2` / `vo2_leak_test` | ask the mask for a room-air O2 cal / a leak test |
+| `vo2_nolio_confirm` / `vo2_nolio_dismiss` | send / drop the pending VO2max |
+| `vo2_result_seen`, `nolio_sync` | close the result, re-read the Nolio profile |
