@@ -85,7 +85,7 @@ Les calibrations sont gardées en mémoire (NVS) et survivent aux redémarrages 
 | `kcal` | 1.0 | Coefficient de débit, fixé par `cal flow` |
 | `deadband` | 0.15 Pa | En dessous, débit nul (bruit du capteur) |
 | `gas_delay` | -1 (auto) | Décalage gaz/débit en s ; auto = `gas_lag` + `chamber_l` / débit |
-| `chamber_l`, `gas_lag` | 3.5 L, 3 s | Volume chambre + tuyau, retard capteurs + transport |
+| `chamber_l`, `gas_lag` | 5.2 L, 3 s | Volume chambre (4,0 L) + tuyau 1,5 m (1,2 L), retard capteurs |
 | `co2` | 1 | 0 = pas de STC31, VO₂ calculée avec `rer` supposé (0,95) |
 | `mass` | 70 kg | Poids pour mL/kg/min |
 | `wifi` | 2 (auto) | 0 off, 1 toujours, 2 si le Pi ne parle plus depuis 60 s |

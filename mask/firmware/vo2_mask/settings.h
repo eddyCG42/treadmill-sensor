@@ -18,9 +18,9 @@ struct Settings {
   double assumedRer = 0.95;
   // Physiology / timing
   // Gas readings lag the flow. -1 = auto: gasLagS + chamber volume / flow
-  // (a 3.5 L chamber at 30 L/min adds 7 s, at 120 L/min under 2 s).
+  // (5.2 L at 30 L/min adds ~10 s, at 120 L/min under 3 s).
   int gasDelayS = -1;
-  double chamberL = 3.5;       // mixing chamber + tube volume
+  double chamberL = 5.2;       // mixing chamber 4.0 L + 1.5 m breathing tube 1.2 L
   double gasLagS = 3.0;        // sensor response + tube transport
   double massKg = 70.0;        // pushed by the Pi from Nolio / treadmill_config
   int autoO2Cal = 1;           // calibrate O2 at boot if the air is still
