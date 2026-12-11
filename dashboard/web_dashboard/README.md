@@ -172,7 +172,10 @@ Body: `{"action": "<name>", "args": {...}}`. All actions return `{ok: true}` or 
 The mask module (ESP32-S3 in the mixing chamber at the treadmill) is plugged
 into the Pi over USB and prints **one JSON line per second**; the ESP32 does all
 the gas-exchange maths, the Pi only records and displays. Protocol, commands
-and field ranges: top of `../treadmill_vo2.py`. The Feather lookup skips the
+and field ranges: top of `../treadmill_vo2.py` and the firmware's
+`mask/PROTOCOL.md`. The Pi sends `PING` every 10 s (otherwise the mask starts
+its stand-alone Wi-Fi after 60 s), `time`/`mass` on connect, and
+`start`/`stop`/`mark palier N` so the mask's own recording matches the run. The Feather lookup skips the
 Espressif VID (0x303A) so the two USB devices can never be swapped.
 
 - **CSV**: every run gains `stage, ve, vo2, vco2, rer, feo2, feco2, rf`
