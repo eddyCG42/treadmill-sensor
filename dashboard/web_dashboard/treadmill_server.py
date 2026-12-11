@@ -61,6 +61,25 @@ except ImportError:
     def get_hr():
         return {"bpm": 0, "connected": False, "device_name": "", "state": "dead"}
 
+try:
+    from treadmill_vo2 import start_vo2_link, get_vo2, vo2_link
+except ImportError:
+    logging.getLogger("treadmill_server").error(
+        "treadmill_vo2 unavailable, VO2 mask disabled", exc_info=True)
+    start_vo2_link = None
+    vo2_link = None
+
+    def get_vo2():
+        return {"connected": False}
+try:
+    import treadmill_vo2_analysis as vo2_analysis
+except ImportError:
+    vo2_analysis = None
+try:
+    import treadmill_nolio as nolio
+except ImportError:
+    nolio = None
+
 
 # =====================================================================
 # Configuration
@@ -145,6 +164,14 @@ CONFIG_DEFAULTS = {
     "hr_max": 198,
     "hr_rest": 56,
     "body_mass_kg": 70.0,
+    # VO2 mask. Profile values above are refreshed from Nolio when configured.
+    "vo2_udp_port": 0,            # 0 = USB serial only (mixing chamber at the treadmill)
+    "vo2_test_warmup_s": 300,     # free warm-up before stage 1
+    "vo2_test_warmup_kmh": 7.0,   # suggested warm-up speed (display only)
+    "vo2_test_start_kmh": 8.0,
+    "vo2_test_step_kmh": 0.5,
+    "vo2_test_step_s": 60,
+    "vo2_test_grade": 1.0,
 }
 
 # Firmware SET keys that are plain numeric runtime params (excludes the ToF
@@ -247,6 +274,13 @@ def sanitize_config(raw_cfg: dict[str, Any] | None) -> dict[str, Any]:
             "hr_max": int(_clamp(_safe_float(src.get("hr_max"), 198), 100, 240)),
             "hr_rest": int(_clamp(_safe_float(src.get("hr_rest"), 56), 30, 120)),
             "body_mass_kg": round(_clamp(_safe_float(src.get("body_mass_kg"), 70.0), 30.0, 200.0), 1),
+            "vo2_udp_port": int(_clamp(_safe_float(src.get("vo2_udp_port"), 0), 0, 65535)),
+            "vo2_test_warmup_s": int(_clamp(_safe_float(src.get("vo2_test_warmup_s"), 300), 0, 1800)),
+            "vo2_test_warmup_kmh": round(_clamp(_safe_float(src.get("vo2_test_warmup_kmh"), 7.0), 3.0, 20.0), 1),
+            "vo2_test_start_kmh": round(_clamp(_safe_float(src.get("vo2_test_start_kmh"), 8.0), 3.0, 20.0), 1),
+            "vo2_test_step_kmh": round(_clamp(_safe_float(src.get("vo2_test_step_kmh"), 0.5), 0.1, 2.0), 2),
+            "vo2_test_step_s": int(_clamp(_safe_float(src.get("vo2_test_step_s"), 60), 15, 600)),
+            "vo2_test_grade": round(_clamp(_safe_float(src.get("vo2_test_grade"), 1.0), 0.0, 15.0), 1),
             # Pi-side cadence detector tunables: carried through so an edit in
             # treadmill_config.json actually takes effect and survives a save.
             "cad_det_enable": bool(src.get("cad_det_enable", True)),
@@ -341,20 +375,25 @@ SERIAL_SILENCE_REOPEN_S = 5.0
 # =====================================================================
 
 ADAFRUIT_USB_VID = 0x239A
+ESPRESSIF_USB_VID = 0x303A   # VO2 mask module: never mistake it for the Feather
 
 
 def find_serial_port() -> Optional[str]:
+    skip: set[str] = set()
     try:
         from serial.tools import list_ports
 
         for port in list_ports.comports():
-            if getattr(port, "vid", None) == ADAFRUIT_USB_VID:
+            vid = getattr(port, "vid", None)
+            if vid == ADAFRUIT_USB_VID:
                 return port.device
+            if vid == ESPRESSIF_USB_VID:
+                skip.add(port.device)
     except ImportError:
         pass
 
     for pattern in ("/dev/ttyACM*", "/dev/ttyUSB*"):
-        ports = glob.glob(pattern)
+        ports = [p for p in sorted(glob.glob(pattern)) if p not in skip]
         if ports:
             return ports[0]
     return None
@@ -786,6 +825,15 @@ class DisplaySmoother:
         return self.s_speed, self.inclin_step, int(round(self.s_cadence))
 
 
+def _vo2_cells(vo2: dict | None) -> list[str]:
+    """CSV cells for the mask columns; blanks when the mask is absent/stale."""
+    if not vo2 or not vo2.get("connected") or vo2.get("st") not in ("ok", "leak"):
+        return [""] * 7
+    fmt = (("ve", "{:.1f}"), ("vo2", "{:.0f}"), ("vco2", "{:.0f}"), ("rer", "{:.2f}"),
+           ("feo2", "{:.2f}"), ("feco2", "{:.2f}"), ("rf", "{:.0f}"))
+    return [f.format(vo2[k]) if k in vo2 else "" for k, f in fmt]
+
+
 class ActivityLogger:
     def __init__(self):
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -856,11 +904,21 @@ class ActivityLogger:
                 "pulses",
                 "pace_factor",
                 "heart_rate",
+                # VO2 mask (empty when not worn) + test stage (0 = warm-up/none)
+                "stage",
+                "ve",
+                "vo2",
+                "vco2",
+                "rer",
+                "feo2",
+                "feco2",
+                "rf",
             ]
         )
         self.last_log = 0.0
 
-    def log(self, elapsed_s: float, raw: dict, cfg: dict, inclin_corr: float | None = None) -> None:
+    def log(self, elapsed_s: float, raw: dict, cfg: dict, inclin_corr: float | None = None,
+            vo2: dict | None = None, stage: int = 0) -> None:
         now = time.time()
         if now - self.last_log < self.log_interval:
             return
@@ -888,6 +946,8 @@ class ActivityLogger:
                 raw["pulses"],
                 f"{pf:.3f}",
                 hr["bpm"],
+                stage,
+                *_vo2_cells(vo2),
             ]
         )
         self.file.flush()
@@ -965,6 +1025,22 @@ class App:
         self._disp_inclin = 0.0
         self._disp_cadence = 0
         self._disp_distance = 0.0
+
+        # VO2 mask: run kind ("test" = graded max test, None = ordinary run,
+        # analysed as casual tracking when the mask sent data), live alert,
+        # post-run analysis and the Nolio push that waits for a tap.
+        self.vo2_kind: Optional[str] = None
+        self._vo2_rows = 0
+        self._vo2_low_since = 0.0
+        self._vo2_alert = ""
+        self._run_started_wall: Optional[datetime] = None
+        self.vo2_result: Optional[dict] = None
+        self.vo2_result_seen = True
+        self.vo2_analysing = False
+        self.nolio_pending: Optional[dict] = None
+        self.nolio_busy = False
+        self.nolio_msg = ""
+        self.nolio_synced_at = 0.0
 
         self._lock = threading.RLock()
 
@@ -1070,7 +1146,13 @@ class App:
                 # un-scaled because the exporter multiplies by pace_factor.
                 log_raw = dict(raw)
                 log_raw["distance_m"] = self._dist_accum / self.cfg["pace_factor"]
-                self.logger.log(elapsed, log_raw, self.cfg, inclin_corr=raw_inclin)
+                vo2 = get_vo2()
+                proto = self._vo2_protocol(elapsed)
+                self.logger.log(elapsed, log_raw, self.cfg, inclin_corr=raw_inclin,
+                                vo2=vo2, stage=proto["stage"] if proto else 0)
+                if vo2.get("connected") and vo2.get("vo2", 0) > 0:
+                    self._vo2_rows += 1
+                self._tick_vo2_alert(vo2, speed, inclin)
                 delta = distance - self.prev_distance
                 self.prev_distance = distance
                 d_alt = elevation_delta(delta, inclin)
@@ -1165,12 +1247,160 @@ class App:
                 "disk_free_mb": round(self.logger.disk_free_mb, 1),
                 "last_save_msg": self.last_save_msg if (time.time() - self.last_save_msg_t < 4) else "",
                 "now": datetime.now().strftime("%H:%M"),
+                "vo2": self._vo2_snapshot(),
                 "strava": (
                     strava_queue.status()
                     if strava_queue
                     else {"pending_count": 0, "last_error": "", "last_error_at": 0, "last_success_at": 0, "oldest_pending": 0}
                 ),
             }
+
+    # ------------------------------------------------------------ VO2 mask
+    def _vo2_protocol(self, elapsed: float) -> Optional[dict]:
+        """Where we are in the graded test, from the run clock (pauses excluded).
+        The Pi does not drive the belt: the kiosk tells the runner what to set."""
+        if self.vo2_kind != "test":
+            return None
+        c = self.cfg
+        warm = c["vo2_test_warmup_s"]
+        step_s = c["vo2_test_step_s"]
+        if elapsed < warm:
+            return {"phase": "warmup", "stage": 0, "target_kmh": c["vo2_test_warmup_kmh"],
+                    "next_kmh": c["vo2_test_start_kmh"], "next_in_s": round(warm - elapsed),
+                    "since_s": round(elapsed), "grade": c["vo2_test_grade"]}
+        k = int((elapsed - warm) // step_s)
+        into = (elapsed - warm) - k * step_s
+        target = round(c["vo2_test_start_kmh"] + k * c["vo2_test_step_kmh"], 2)
+        return {"phase": "stage", "stage": k + 1, "target_kmh": target,
+                "next_kmh": round(target + c["vo2_test_step_kmh"], 2),
+                "next_in_s": round(step_s - into), "since_s": round(into),
+                "grade": c["vo2_test_grade"]}
+
+    def _tick_vo2_alert(self, vo2: dict, speed: float, grade: float) -> None:
+        """Leak watch: the mask's own leak flag, or measured VO2 far below what
+        the ACSM running equation predicts for a whole minute at running speed
+        (air escaping around the seal is never measured)."""
+        if not vo2.get("connected"):
+            self._vo2_alert = "Masque déconnecté" if self._vo2_rows else ""
+            self._vo2_low_since = 0.0
+            return
+        if vo2.get("st") == "leak":
+            self._vo2_alert = "Fuite au masque"
+            return
+        if vo2.get("st") == "err":
+            self._vo2_alert = vo2.get("msg") or "Erreur capteur masque"
+            return
+        rel = vo2.get("vo2_s", 0.0) / max(self.cfg["body_mass_kg"], 1.0)
+        now = time.monotonic()
+        if speed >= 7.0 and rel > 0 and vo2_analysis and rel < 0.75 * vo2_analysis.acsm_vo2(speed, grade):
+            if not self._vo2_low_since:
+                self._vo2_low_since = now
+            if now - self._vo2_low_since >= 60:
+                self._vo2_alert = "VO2 anormalement basse : fuite ?"
+                return
+        else:
+            self._vo2_low_since = 0.0
+        self._vo2_alert = ""
+
+    def _vo2_snapshot(self) -> dict:
+        v = get_vo2()
+        mass = max(self.cfg["body_mass_kg"], 1.0)
+        res = self.vo2_result
+        summary = None
+        if res:
+            summary = {k: res.get(k) for k in (
+                "ok", "error", "kind", "csv", "has_co2", "vo2peak_rel", "vo2max_rel", "maximal",
+                "criteria", "hr_peak", "rer_peak", "ve_peak", "sv1", "sv2", "zones",
+                "threshold_method", "acsm_ratio", "acsm_warning", "stages_completed",
+                "last_stage_speed_kmh", "mass_kg")}
+            summary["steady"] = (res.get("steady") or [])[-3:]
+        proto = self._vo2_protocol(self._elapsed_unlocked()) if self.screen in (
+            self.SCREEN_RUN, self.SCREEN_PAUSED) else None
+        if proto:
+            proto["speed_ok"] = proto["since_s"] < 15 or abs(self._disp_speed - proto["target_kmh"]) <= 0.3
+        return {
+            "connected": bool(v.get("connected")),
+            "transport": v.get("transport", ""),
+            "st": v.get("st", ""),
+            "msg": v.get("msg", ""),
+            "bat": v.get("bat"),
+            "leak": v.get("leak"),
+            "vo2_rel": round(v.get("vo2_s", 0.0) / mass, 1),
+            "ve": round(v.get("ve_s", 0.0), 1),
+            "rer": round(v["rer_s"], 2) if "rer_s" in v else None,
+            "feo2": v.get("feo2"),
+            "feco2": v.get("feco2"),
+            "rf": v.get("rf"),
+            "mass_kg": self.cfg["body_mass_kg"],
+            "kind": self.vo2_kind,
+            "protocol": proto,
+            "alert": self._vo2_alert if self.screen in (self.SCREEN_RUN, self.SCREEN_PAUSED) else "",
+            "analysing": self.vo2_analysing,
+            "result": summary,
+            "result_new": not self.vo2_result_seen,
+            "nolio": {
+                "configured": bool(nolio and nolio.is_configured()),
+                "pending": self.nolio_pending,
+                "busy": self.nolio_busy,
+                "msg": self.nolio_msg,
+                "synced_at": self.nolio_synced_at,
+            },
+        }
+
+    def _vo2_analyse_async(self, csv_path: str, kind: Optional[str], started: Optional[datetime]) -> None:
+        """Runs after Save, off the tick and HTTP threads."""
+        mass = self.cfg["body_mass_kg"]
+        hr_max = self.cfg["hr_max"]
+        warm = self.cfg["vo2_test_warmup_s"] if kind == "test" else 0
+
+        def work():
+            try:
+                res = vo2_analysis.analyse_file(csv_path, mass, hr_max, kind or "suivi", warm)
+                res["date"] = (started or datetime.now()).strftime("%Y-%m-%d %H:%M")
+                stem = os.path.splitext(os.path.basename(csv_path))[0]
+                _atomic_write_json(os.path.join(LOG_DIR, f"vo2_{stem}.json"), res)
+                hist = {k: res.get(k) for k in ("date", "kind", "csv", "vo2peak_rel", "vo2max_rel",
+                                                  "maximal", "hr_peak", "acsm_ratio")}
+                hist["sv1"] = res.get("sv1")
+                hist["sv2"] = res.get("sv2")
+                hist["steady"] = res.get("steady")
+                with open(os.path.join(LOG_DIR, "vo2_history.jsonl"), "a", encoding="utf-8") as f:
+                    f.write(json.dumps(_json_finite(hist)) + "\n")
+            except Exception as exc:
+                LOGGER.exception("VO2 analysis failed for %s", csv_path)
+                res = {"ok": False, "error": f"Analyse impossible : {exc}", "kind": kind}
+            with self._lock:
+                self.vo2_result = res
+                self.vo2_result_seen = False
+                self.vo2_analysing = False
+                if res.get("ok") and kind == "test" and res.get("vo2max_rel"):
+                    when = started or datetime.now()
+                    self.nolio_pending = {
+                        "value": res["vo2max_rel"],
+                        "date": when.strftime("%Y-%m-%d"),
+                        "hour": when.strftime("%H:%M"),
+                        "csv": res.get("csv", ""),
+                    }
+                    self.nolio_msg = ""
+
+        self.vo2_analysing = True
+        threading.Thread(target=work, name="vo2-analysis", daemon=True).start()
+
+    def apply_nolio_profile(self, prof: dict) -> None:
+        with self._lock:
+            changed = False
+            for src, dst, cast in (("weight", "body_mass_kg", lambda x: round(x, 1)),
+                                   ("hr_max", "hr_max", lambda x: int(round(x))),
+                                   ("hr_rest", "hr_rest", lambda x: int(round(x)))):
+                if src in prof and self.cfg.get(dst) != cast(prof[src]):
+                    self.cfg[dst] = cast(prof[src])
+                    changed = True
+            if changed:
+                self._persist_cfg()
+                LOGGER.info("Profile from Nolio: %s kg, HRmax %s, HRrest %s",
+                            self.cfg["body_mass_kg"], self.cfg["hr_max"], self.cfg["hr_rest"])
+            if prof:
+                self.nolio_synced_at = time.time()
 
     def _calib_progress(self) -> float:
         if self.calib_state != "recording":
@@ -1299,6 +1529,10 @@ class App:
         self.hr_sum = 0
         self.hr_count = 0
         self.hr_max = 0
+        self._vo2_rows = 0
+        self._vo2_low_since = 0.0
+        self._vo2_alert = ""
+        self._run_started_wall = datetime.now()
         self.logger.start()
         self.screen = self.SCREEN_RUN
 
@@ -1364,6 +1598,8 @@ class App:
                 return {"ok": False, "error": str(exc)}
 
     def cmd_start(self, args):
+        if self.screen == self.SCREEN_IDLE:
+            self.vo2_kind = None
         self._start()
 
     def cmd_pause(self, args):
@@ -1379,12 +1615,19 @@ class App:
             self.screen = self.SCREEN_SAVE
 
     def cmd_save(self, args):
+        csv_path = self.logger.filepath
+        had_vo2 = self._vo2_rows >= 60
+        kind, started = self.vo2_kind, self._run_started_wall
         self._save_and_export()
         self._reset_session()
+        self.vo2_kind = None
+        if had_vo2 and csv_path and vo2_analysis and os.path.exists(csv_path):
+            self._vo2_analyse_async(csv_path, kind, started)
 
     def cmd_discard(self, args):
         self.logger.discard()
         self._reset_session()
+        self.vo2_kind = None
         self._note("Activite supprimee")
 
     def cmd_resume_from_save(self, args):
@@ -1523,6 +1766,69 @@ class App:
         self._note("Feather diag voir logs")
         return {"sent": list(queries)}
 
+    def cmd_vo2_start_test(self, args):
+        if self.screen != self.SCREEN_IDLE:
+            self._note("Termine l'activité en cours d'abord")
+            return
+        if not get_vo2().get("connected"):
+            self._note("Masque VO2 non connecté")
+            return
+        self.vo2_kind = "test"
+        self._start()
+        if self.screen != self.SCREEN_RUN:
+            self.vo2_kind = None
+
+    def cmd_vo2_cal_o2(self, args):
+        ok = bool(vo2_link and vo2_link.send_command("CAL_O2"))
+        self._note("Calibration O2 à l'air ambiant…" if ok else "Masque VO2 non connecté")
+
+    def cmd_vo2_leak_test(self, args):
+        ok = bool(vo2_link and vo2_link.send_command("LEAK_TEST"))
+        self._note("Bouche les entrées d'air et inspire 5 s" if ok else "Masque VO2 non connecté")
+
+    def cmd_vo2_result_seen(self, args):
+        self.vo2_result_seen = True
+
+    def cmd_vo2_nolio_dismiss(self, args):
+        self.nolio_pending = None
+        self.nolio_msg = "Non envoyé à Nolio"
+
+    def cmd_vo2_nolio_confirm(self, args):
+        """Explicit tap = the runner's consent for THIS value only."""
+        pending = self.nolio_pending
+        if not pending:
+            return {"sent": False}
+        if not (nolio and nolio.is_configured()):
+            self.nolio_msg = "Nolio non configuré sur le Pi"
+            return {"sent": False}
+        if self.nolio_busy:
+            return {"sent": False}
+        self.nolio_busy = True
+        self.nolio_msg = "Envoi à Nolio…"
+
+        def work():
+            try:
+                nolio.push_vo2max(pending["value"], pending["date"], pending["hour"],
+                                  f"Test VO2max tapis (masque DIY) - {pending['csv']}")
+                msg, done = f"VO2max {pending['value']} envoyée à Nolio", True
+            except Exception as exc:
+                LOGGER.warning("Nolio push failed: %s", exc)
+                msg, done = f"Échec Nolio : {exc}", False
+            with self._lock:
+                self.nolio_busy = False
+                self.nolio_msg = msg
+                if done and self.nolio_pending is pending:
+                    self.nolio_pending = None
+
+        threading.Thread(target=work, name="nolio-push", daemon=True).start()
+        return {"sent": True}
+
+    def cmd_nolio_sync(self, args):
+        if not (nolio and nolio.is_configured()):
+            self.nolio_msg = "Nolio non configuré sur le Pi"
+            return
+        threading.Thread(target=_nolio_sync_once, name="nolio-sync", daemon=True).start()
+
     def cmd_retry_strava(self, args):
         if not strava_queue:
             return {"pending_count": 0}
@@ -1535,9 +1841,46 @@ class App:
 APP = App()
 
 
+def _nolio_sync_once() -> None:
+    try:
+        prof = nolio.fetch_profile()
+    except Exception as exc:
+        LOGGER.warning("Nolio profile sync failed: %s", exc)
+        return
+    APP.apply_nolio_profile(prof)
+
+
+def nolio_sync_loop() -> None:
+    """Profile refresh at boot then every 6 h (weight changes slowly)."""
+    time.sleep(20)   # let Wi-Fi / NTP come up
+    while True:
+        if nolio and nolio.is_configured():
+            _nolio_sync_once()
+        time.sleep(6 * 3600)
+
+
 # =====================================================================
 # HTTP layer
 # =====================================================================
+
+_RUN_CSV_RE = __import__("re").compile(r"^run_\d{8}_\d{6}\.csv$")
+
+
+def _vo2_history(limit: int = 50) -> list:
+    path = os.path.join(LOG_DIR, "vo2_history.jsonl")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.readlines()[-limit:]
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "TreadmillHTTP/1.0"
@@ -1643,6 +1986,19 @@ class Handler(BaseHTTPRequestHandler):
         with open(path, "rb") as f:
             self._send(200, f.read(), ctype)
 
+    def _send_run_csv(self, query: str) -> None:
+        """Download one run CSV (to archive a test from the iPad)."""
+        from urllib.parse import parse_qs
+        name = (parse_qs(query).get("name") or [""])[0]
+        if not _RUN_CSV_RE.match(name):
+            return self._send(400, b"bad name", "text/plain")
+        path = os.path.join(LOG_DIR, name)
+        if not os.path.isfile(path):
+            return self._send(404, b"not found", "text/plain")
+        with open(path, "rb") as f:
+            self._send(200, f.read(), "text/csv; charset=utf-8",
+                       {"Content-Disposition": f'attachment; filename="{name}"'})
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path in {"/", "/index.html"}:
@@ -1655,6 +2011,16 @@ class Handler(BaseHTTPRequestHandler):
             tick_age = time.monotonic() - _last_tick[0]
             return self._send_json({"ok": tick_age < TICK_WATCHDOG_S, "ts": time.time(),
                                     "tick_age_s": round(tick_age, 1)})
+        if parsed.path == "/api/vo2/result":
+            with APP._lock:
+                res = APP.vo2_result
+            return self._send_json(res or {"ok": False, "error": "aucun résultat"})
+        if parsed.path == "/api/vo2/history":
+            return self._send_json(_vo2_history())
+        if parsed.path == "/api/vo2/csv":
+            if not self._authorize_api():
+                return self._send_json({"ok": False, "error": "forbidden"}, 403)
+            return self._send_run_csv(parsed.query)
         if parsed.path.startswith("/static/"):
             return self._send_static(parsed.path[len("/static/") :])
         if "/" not in parsed.path[1:]:
@@ -1754,6 +2120,14 @@ def main() -> None:
             start_hr_monitor(APP.cfg.get("hr_mac") or None)
         except Exception as exc:
             LOGGER.warning("start_hr_monitor failed: %s", exc, exc_info=True)
+
+    if start_vo2_link:
+        try:
+            start_vo2_link(APP.cfg.get("vo2_udp_port", 0))
+        except Exception as exc:
+            LOGGER.warning("start_vo2_link failed: %s", exc, exc_info=True)
+    if nolio:
+        threading.Thread(target=nolio_sync_loop, name="nolio-sync", daemon=True).start()
 
     if strava_queue:
         try:

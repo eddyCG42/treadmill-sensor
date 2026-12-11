@@ -79,7 +79,7 @@ echo "===================================================================="
 echo "[1/7] Checking layout…"
 [ -d "$WEB" ] || { echo "  ERROR: $WEB not found. Copy web_dashboard/ there first."; exit 1; }
 [ -f "$WEB/treadmill_server.py" ] || { echo "  ERROR: treadmill_server.py missing."; exit 1; }
-for m in treadmill_metrics.py treadmill_cadence.py treadmill_export.py treadmill_strava.py treadmill_hr.py; do
+for m in treadmill_metrics.py treadmill_cadence.py treadmill_export.py treadmill_strava.py treadmill_hr.py treadmill_vo2.py treadmill_vo2_analysis.py treadmill_nolio.py; do
   if [ ! -f "$ROOT/$m" ]; then
     echo "  WARN: $ROOT/$m missing — features depending on it will be disabled."
   else

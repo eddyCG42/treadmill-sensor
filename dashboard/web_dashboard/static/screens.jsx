@@ -5,7 +5,7 @@ const { useState: useStateS } = React;
 // ---------- IDLE / START SCREEN ----------
 // Mode is chosen HERE, before starting. Big visual difference between PISTE and RANDOM.
 function IdleScreen({ mode, setMode, onStart, onCalibration, ble, setBle, lastRun, liveSpeed, liveIncline, liveHR, hrInfo = {},
-                     routeCount = 0, routeMinKm = 0, routeMaxKm = 0 }) {
+                     routeCount = 0, routeMinKm = 0, routeMaxKm = 0, onVo2 = null, vo2Info = {} }) {
   // Random-pool description built from the live catalogue (GPX dropped into
   // ~/treadmill_routes on the Pi), so it never goes stale as routes change.
   const fmtKm = (v) => (Number(v) % 1 === 0 ? String(v) : Number(v).toFixed(1)).replace('.', ',');
@@ -50,6 +50,14 @@ function IdleScreen({ mode, setMode, onStart, onCalibration, ble, setBle, lastRu
         <Btn color="green" size="xl" onClick={onStart} style={{ flex: 1, height: 84, fontSize: 32, letterSpacing: 4, flexDirection: 'row', whiteSpace: 'nowrap' }}>
           <span>▶ START</span>
         </Btn>
+        {onVo2 && (
+          <Btn color="ghost" size="xl" onClick={onVo2} style={{ width: 110, height: 84, flexDirection: 'column', gap: 2 }}>
+            <span style={{ fontSize: 11, opacity: 0.85, letterSpacing: 1, display: 'flex', alignItems: 'center', gap: 5 }}>
+              <Dot color={vo2Info.color || TOKENS.textFaint} /> MASQUE
+            </span>
+            <span style={{ fontSize: 22 }}>VO₂</span>
+          </Btn>
+        )}
         <Btn color={ble ? 'green' : 'neutral'} size="xl" onClick={() => setBle(!ble)} style={{ width: 130, height: 84, flexDirection: 'column', gap: 2 }}>
           <span style={{ fontSize: 11, opacity: 0.85, letterSpacing: 1 }}>BLE</span>
           <span style={{ fontSize: 22 }}>{ble ? 'ON' : 'OFF'}</span>
