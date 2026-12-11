@@ -46,3 +46,6 @@ Cadence*.xlsx
 .upload_queue.json
 treadmill_config.json
 treadmill_logs/
+
+# === VO2 mask host tests ===
+mask/test/test_vo2_core
