@@ -34,6 +34,8 @@ Param PARAMS[] = {
     {"gas_lag", K_DBL, &S.gasLagS, 0, 20, false},
     {"mass", K_DBL, &S.massKg, 30, 200, false},
     {"auto_o2", K_INT, &S.autoO2Cal, 0, 1, false},
+    {"heater_max", K_INT, &S.heaterMaxPct, 0, 50, false},
+    {"heater_rh", K_DBL, &S.heaterRh, 40, 98, false},
     {"wifi", K_INT, &S.wifiEnabled, 0, 2, false},
     {"ssid", K_STR, &S.ssid, 0, 0, false},
     {"pass", K_STR, &S.pass, 0, 0, true},

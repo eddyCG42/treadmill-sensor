@@ -97,3 +97,6 @@ BaseType_t xQueueReceive(QueueHandle_t, void*, TickType_t);
 TickType_t xTaskGetTickCount();
 void vTaskDelayUntil(TickType_t*, TickType_t);
 BaseType_t xTaskCreatePinnedToCore(void (*)(void*), const char*, uint32_t, void*, unsigned, void*, int);
+#define ESP_ARDUINO_VERSION_MAJOR 3
+bool ledcAttach(uint8_t pin, uint32_t freq, uint8_t bits);
+bool ledcWrite(uint8_t pin, uint32_t duty);

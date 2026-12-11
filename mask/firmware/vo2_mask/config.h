@@ -9,6 +9,10 @@
 #define PIN_SDA 5        // D4
 #define PIN_SCL 6        // D5
 #define PIN_LED 21       // user LED (active low on XIAO ESP32-S3)
+#define PIN_ADS_RDY 4    // D3, ADS1115 ALERT/RDY (wired, unused: ADC runs continuous)
+#define PIN_HEATER 3     // D2, anti-condensation heater MOSFET, active high
+#define HEATER_PWM_HZ 1000
+#define HEATER_MAX_PCT 50  // 2 x 100 ohm on 5 V: hardware limit 50 %
 #define I2C_HZ 100000    // 100 kHz: robust over the cable to the chamber
 
 // ---- I2C addresses ----
@@ -16,14 +20,15 @@
 #define ADDR_ADS1115 0x48
 #define ADDR_BME280 0x76   // 0x77 tried automatically
 #define ADDR_STC31 0x29
-#define ADDR_SHTC3 0x70
+#define ADDR_SHT40 0x44   // SHT40-AD1B on the sensor PCB
+#define ADDR_SHTC3 0x70   // older SHTC3 option, used if no SHT40
 
 // ---- Timing ----
 #define FLOW_PERIOD_MS 10        // SDP810 read, 100 Hz
 #define O2_PERIOD_MS 100         // ADS1115 read, 10 Hz (ADC runs at 128 SPS)
-#define ENV_PERIOD_MS 1000       // BME280 / SHTC3 / STC31 cycle
+#define ENV_PERIOD_MS 1000       // BME280 / SHT40 / STC31 cycle
 #define STC31_MEAS_MS 120        // low-cross-sensitivity mode: 110 ms typical
-#define SHTC3_MEAS_MS 15
+#define SHT_MEAS_MS 15           // SHT40 high precision 8.3 ms, SHTC3 12 ms
 
 // ---- Sensor limits ----
 #define SDP_SAT_PA 495.0         // SDP810-500Pa clips at +/-500 Pa

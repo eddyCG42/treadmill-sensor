@@ -19,7 +19,7 @@ voir [PROTOCOL.md](PROTOCOL.md)).
 |---|---|
 | `firmware/vo2_mask/vo2_mask.ino` | Tâche capteurs 100 Hz, calibrations, commandes, sessions |
 | `firmware/vo2_mask/vo2_core.*` | Toute la physique (Venturi, BTPS/STPD, Haldane, respirations), sans Arduino |
-| `firmware/vo2_mask/sensors.*` | Pilotes I²C : SDP810, ADS1115, BME280, SHTC3, STC31-C |
+| `firmware/vo2_mask/sensors.*` | Pilotes I²C : SDP810, ADS1115, BME280, SHT40 (ou SHTC3), STC31-C |
 | `firmware/vo2_mask/settings.*` | Réglages en mémoire NVS (`set <clé> <valeur>`) |
 | `firmware/vo2_mask/logstore.*` | Enregistrements CSV sur LittleFS |
 | `firmware/vo2_mask/net.*`, `web_page.h` | Wi-Fi, UDP, mDNS, page web |
@@ -28,7 +28,8 @@ voir [PROTOCOL.md](PROTOCOL.md)).
 
 ## Câblage
 
-Tout est sur un seul bus I²C (3,3 V), câble 4 fils vers la chambre de mélange.
+Brochage de la carte capteurs `vo2-pcb` (XIAO soudé sur la carte, dans la chambre au tapis).
+Tout est sur un seul bus I²C (3,3 V).
 
 | XIAO ESP32-S3 | Vers |
 |---|---|
@@ -36,6 +37,8 @@ Tout est sur un seul bus I²C (3,3 V), câble 4 fils vers la chambre de mélange
 | GND | GND de tous les capteurs, **et borne − de la cellule O₂** |
 | D4 (GPIO5) | SDA |
 | D5 (GPIO6) | SCL |
+| D3 (GPIO4) | ALERT/RDY de l'ADS1115 (câblé, non utilisé : conversion continue) |
+| D2 (GPIO3) | Chauffage anti-condensation, MOSFET actif haut, PWM 1 kHz limité à 50 % |
 
 | Capteur | Adresse | Notes |
 |---|---|---|
@@ -43,7 +46,7 @@ Tout est sur un seul bus I²C (3,3 V), câble 4 fils vers la chambre de mélange
 | ADS1115 | 0x48 | A0 = cellule O₂ +, A1 = cellule O₂ − (reliée à GND), gain ±0,256 V |
 | BME280 | 0x76 ou 0x77 | Pression absolue (et T/HR de secours) |
 | STC31-C | 0x29 | CO₂ dans l'air 0-40 %, mode faible sensibilité croisée |
-| SHTC3 | 0x70 | T/HR du gaz dans la chambre (compensation O₂, CO₂, débit) |
+| SHT40-AD1B | 0x44 | T/HR du gaz dans la chambre (compensation O₂, CO₂, débit). Un SHTC3 à 0x70 marche aussi |
 
 Le SDP810 et le STC31 n'ont pas de résistances de rappel : il en faut une paire (4,7 kΩ
 vers 3,3 V) sur SDA/SCL, ou celles des cartes Adafruit. Le bus tourne à 100 kHz pour
@@ -66,7 +69,9 @@ supporter le câble.
    ventilateur), puis `cal o2` (10 s). À refaire avant chaque test progressif. Au démarrage, le
    module rafraîchit seul la calibration si l'écart avec la précédente est sous 8 % (il ne crée
    jamais la première, pour ne pas calibrer sur de l'air expiré resté dans la chambre).
-5. **CO₂** : dehors ou fenêtre ouverte, `cal co2` (référence 0,04 %, 15 s).
+5. **CO₂** : dehors ou fenêtre ouverte, `cal co2` (référence 0,04 %, 15 s). Comme le recommande
+   le guide Sensirion, le zéro est refait seul 35 s après chaque démarrage, s'il ne s'écarte pas
+   de plus de 0,3 % du précédent (sinon la chambre contient encore de l'air expiré).
 6. **Débit** (une fois, puis tous les quelques mois) : `cal flow 3` puis au moins 5 coups de
    seringue de 3 L **dans le sens de l'expiration**, à des vitesses variées, puis `cal flow end`.
    Le module rejette les coups à plus de 8 % de la médiane et affiche le coefficient de variation.
@@ -87,7 +92,9 @@ Les calibrations sont gardées en mémoire (NVS) et survivent aux redémarrages 
 | `gas_delay` | -1 (auto) | Décalage gaz/débit en s ; auto = `gas_lag` + `chamber_l` / débit |
 | `chamber_l`, `gas_lag` | 5.2 L, 3 s | Volume chambre (4,0 L) + tuyau 1,5 m (1,2 L), retard capteurs |
 | `co2` | 1 | 0 = pas de STC31, VO₂ calculée avec `rer` supposé (0,95) |
-| `mass` | 70 kg | Poids pour mL/kg/min |
+| `mass` | 70 kg | Poids pour mL/kg/min (envoyé par le Pi) |
+| `heater_max`, `heater_rh` | 50 %, 80 % | Chauffage : puissance max (0 = arrêt) et humidité visée dans la chambre |
+| `auto_o2` | 1 | Rafraîchit O₂ et CO₂ à l'air ambiant au démarrage |
 | `wifi` | 2 (auto) | 0 off, 1 toujours, 2 si le Pi ne parle plus depuis 60 s |
 | `ssid`, `pass`, `ap_pass`, `pi_host`, `udp_port` | | Wi-Fi (`wifi <ssid> <pass>` en un coup) |
 

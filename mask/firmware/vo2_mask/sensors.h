@@ -6,7 +6,7 @@ struct EnvReadings {
   // BME280 (absolute pressure; T/RH fallback for the chamber gas)
   bool bmeOk = false;
   double pHpa = 1013.25, bmeT = 22.0, bmeRh = 50.0;
-  // SHTC3 on the CO2 board, in the mixing chamber
+  // SHT40 (or SHTC3) on the sensor PCB, in the mixing chamber
   bool shtOk = false;
   double shtT = 0, shtRh = 0;
   // STC31-C
@@ -35,7 +35,7 @@ class Sensors {
   bool readO2mV(double* mv);
 
   // Non-blocking environment cycle: call often, it advances a small state
-  // machine (BME280 read, SHTC3 trigger/read, STC31 compensation/trigger/read).
+  // machine (BME280 read, SHT40 trigger/read, STC31 compensation/trigger/read).
   void pollEnv(uint32_t nowMs);
   // Direct BME280 pressure read (leak test, 10 Hz). False if no BME280.
   bool readPressureNow(double* hPa);
@@ -56,6 +56,7 @@ class Sensors {
   int envState_ = 0;
   uint32_t envT0_ = 0, stcT0_ = 0, shtT0_ = 0;
   bool stcPending_ = false, shtPending_ = false;
+  bool sht40_ = true;  // false = SHTC3 at 0x70
 };
 
 uint8_t sensirionCrc8(const uint8_t* data, int len);

@@ -45,6 +45,7 @@ seulement avec le capteur CO₂.
 | `feo2_now`, `feco2_now` | % | Dernière seconde, sans moyenne |
 | `flow` | L/s | Débit moyen de la dernière seconde |
 | `breaths`, `mass`, `gas_delay` | | Respirations depuis le démarrage, poids utilisé, décalage gaz/débit (s) |
+| `heat` | % | Puissance du chauffage anti-condensation |
 | `flags` | texte | `o2_uncal`, `no_co2`, `dp_sat`, `sdp_err`, `no_bme`, `o2_range`, `no_o2`, `cal`, séparés par `\|` |
 
 Exemple :

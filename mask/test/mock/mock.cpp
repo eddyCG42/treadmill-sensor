@@ -9,6 +9,8 @@ void delay(uint32_t) {}
 void delayMicroseconds(uint32_t) {}
 void pinMode(int, int) {}
 void digitalWrite(int, int) {}
+bool ledcAttach(uint8_t, uint32_t, uint8_t) { return true; }
+bool ledcWrite(uint8_t, uint32_t) { return true; }
 SemaphoreHandle_t xSemaphoreCreateMutex() { return nullptr; }
 BaseType_t xSemaphoreTake(SemaphoreHandle_t, TickType_t) { return 1; }
 BaseType_t xSemaphoreGive(SemaphoreHandle_t) { return 1; }

@@ -1,7 +1,7 @@
 // VO2 mask — XIAO ESP32-S3 firmware
 // ---------------------------------------------------------------------------
 // Reads the expired-air flow (Venturi + SDP810), O2 (galvanic cell via
-// ADS1115), CO2 (STC31-C + SHTC3) and pressure (BME280) in the mixing chamber,
+// ADS1115), CO2 (STC31-C + SHT40) and pressure (BME280) in the mixing chamber,
 // detects breaths and computes VE, VO2, VCO2 and RER every second.
 //
 // Link to EddyPi: USB serial (primary). One JSON object per line:
@@ -68,6 +68,9 @@ static uint32_t sessionStartMs = 0, lastBreathMs = 0, epochAtBoot = 0;
 static uint32_t recentBreaths[32];  // ms of recent breath ends (ring)
 static int recentHead = 0;
 static uint32_t lastPiContactMs = 0;
+
+static void heaterBegin();
+static void heaterWrite(int pct);
 
 // ---------------- helpers ----------------
 // Auxiliary messages (breath, cal, session, mark) are sent as `EV {json}` so a
@@ -197,6 +200,10 @@ static void calStepSecond(uint32_t now, double o2mv, bool o2ok, const EnvReading
     if (calBreathSeen) return calFinish(false, "co2", "breathing detected: use outdoor or well-ventilated air");
     if (calN < 8) return calFinish(false, "co2", "no CO2 reading (STC31?)");
     double off = calRef - calSum / calN;
+    if (calAuto && fabs(off - S.co2OffsetPct) > 0.3) {
+      snprintf(msg, sizeof msg, "skipped: %.2f %% CO2 read, chamber not at ambient air?", calSum / calN);
+      return calFinish(false, "co2", msg);
+    }
     if (fabs(off) > 1.0) {
       snprintf(msg, sizeof msg, "offset %.2f %% too large: sensor or wiring problem", off);
       return calFinish(false, "co2", msg);
@@ -473,6 +480,7 @@ void snapshotJson(const Snapshot& s, String& out) {
   jnum(out, "breaths", s.breaths, 0);
   jnum(out, "mass", kg, 1);
   jnum(out, "gas_delay", s.gasDelayS, 0);
+  jnum(out, "heat", s.heaterPct, 0);
   out += ",\"flags\":\"" + fl + "\"}";
 }
 
@@ -740,6 +748,7 @@ void setup() {
   eventQ = xQueueCreate(16, sizeof(EventMsg));
 
   if (!logBegin()) Serial.println(F("[ERR] LittleFS mount failed: no local logs"));
+  heaterBegin();
   sensors.begin(S.co2Enabled);
   applyCoreSettings();
   const SensorPresence& h = sensors.present();
@@ -752,7 +761,7 @@ void setup() {
 }
 
 static void bootCalibrations() {
-  static bool zeroDone = false, o2Done = false;
+  static bool zeroDone = false, o2Done = false, co2Done = false;
   uint32_t now = millis();
   if (!zeroDone && now > 2000) {
     zeroDone = true;
@@ -770,6 +779,49 @@ static void bootCalibrations() {
       xSemaphoreGive(coreMux);
     }
   }
+  // CO2 zero at ambient air at each boot (Sensirion STC31-C guide), accepted
+  // only if the reading is within 0.3 % of the stored offset.
+  if (!co2Done && now > 35000) {
+    co2Done = true;
+    if (S.autoO2Cal && S.co2Enabled) {
+      xSemaphoreTake(coreMux, portMAX_DELAY);
+      if (calMode == CAL_NONE) calBegin(CAL_CO2, true, 0.04);
+      xSemaphoreGive(coreMux);
+    }
+  }
+}
+
+// Anti-condensation heater: slow integral control on the chamber RH.
+static int heaterPct = 0;
+
+static void heaterBegin() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(PIN_HEATER, HEATER_PWM_HZ, 8);
+#else
+  ledcSetup(0, HEATER_PWM_HZ, 8);
+  ledcAttachPin(PIN_HEATER, 0);
+#endif
+  heaterWrite(0);
+}
+static void heaterWrite(int pct) {
+  uint32_t duty = (uint32_t)(255 * pct / 100);
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(PIN_HEATER, duty);
+#else
+  ledcWrite(0, duty);
+#endif
+}
+static void heaterUpdate(const EnvReadings& env) {
+  static double acc = 0;
+  int maxPct = constrain(S.heaterMaxPct, 0, HEATER_MAX_PCT);
+  if (maxPct == 0 || !env.shtOk) {
+    acc = 0;
+  } else {
+    acc += 1.0 * (env.shtRh - S.heaterRh);  // %/s per % RH above target
+    acc = constrain(acc, 0.0, (double)maxPct);
+  }
+  int pct = (int)lround(acc);
+  if (pct != heaterPct) { heaterPct = pct; heaterWrite(pct); }
 }
 
 void loop() {
@@ -792,6 +844,8 @@ void loop() {
 
   Snapshot s;
   while (xQueueReceive(snapQ, &s, 0) == pdTRUE) {
+    heaterUpdate(s.env);
+    s.heaterPct = heaterPct;
     handleSnapshot(s);
     digitalWrite(PIN_LED, (s.seq & 1) ? LOW : HIGH);  // 0.5 Hz blink = alive
   }

@@ -23,7 +23,10 @@ struct Settings {
   double chamberL = 5.2;       // mixing chamber 4.0 L + 1.5 m breathing tube 1.2 L
   double gasLagS = 3.0;        // sensor response + tube transport
   double massKg = 70.0;        // pushed by the Pi from Nolio / treadmill_config
-  int autoO2Cal = 1;           // calibrate O2 at boot if the air is still
+  int autoO2Cal = 1;           // refresh O2 (20 s) and CO2 (35 s) cal at boot if ambient
+  // Anti-condensation heater (PCB D2): keeps the chamber RH under heaterRh
+  int heaterMaxPct = 50;       // 0 = off, hardware limit 50 %
+  double heaterRh = 80.0;
   // Network (optional: the Pi link is USB serial)
   int wifiEnabled = 2;          // 0 off, 1 on, 2 auto (on if the Pi is silent)
   String ssid, pass;

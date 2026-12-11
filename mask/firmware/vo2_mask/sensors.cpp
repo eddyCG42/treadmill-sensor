@@ -1,4 +1,4 @@
-// sensors.cpp — SDP810, ADS1115, BME280, SHTC3, STC31-C
+// sensors.cpp — SDP810, ADS1115, BME280, SHT40 (or SHTC3), STC31-C
 #include "sensors.h"
 #include <Wire.h>
 #include <Adafruit_ADS1X15.h>
@@ -114,8 +114,16 @@ void Sensors::rescan(bool co2Enabled) {
                       Adafruit_BME280::FILTER_X4, Adafruit_BME280::STANDBY_MS_125);
   }
   if (!have_.sht) {
-    have_.sht = i2cCmd(ADDR_SHTC3, 0x3517);  // wake-up answers if present
-    if (have_.sht) { delayMicroseconds(300); i2cCmd(ADDR_SHTC3, 0xB098); }
+    Wire.beginTransmission(ADDR_SHT40);
+    if (Wire.endTransmission() == 0) {
+      have_.sht = true;
+      sht40_ = true;
+    } else if (i2cCmd(ADDR_SHTC3, 0x3517)) {  // SHTC3 wake-up answers if present
+      have_.sht = true;
+      sht40_ = false;
+      delayMicroseconds(300);
+      i2cCmd(ADDR_SHTC3, 0xB098);
+    }
   }
   if (co2Enabled && !have_.stc) have_.stc = startStc();
   if (!co2Enabled) have_.stc = false;
@@ -131,17 +139,22 @@ bool Sensors::readPressureNow(double* hPa) {
 
 void Sensors::pollEnv(uint32_t now) {
   // Finish pending conversions
-  if (shtPending_ && now - shtT0_ >= SHTC3_MEAS_MS) {
+  if (shtPending_ && now - shtT0_ >= SHT_MEAS_MS) {
     shtPending_ = false;
     uint16_t w[2];
-    if (i2cReadWords(ADDR_SHTC3, w, 2) == 2) {
-      env_.shtT = -45.0 + 175.0 * w[0] / 65536.0;
-      env_.shtRh = 100.0 * w[1] / 65536.0;
+    if (i2cReadWords(sht40_ ? ADDR_SHT40 : ADDR_SHTC3, w, 2) == 2) {
+      if (sht40_) {
+        env_.shtT = -45.0 + 175.0 * w[0] / 65535.0;
+        env_.shtRh = constrain(-6.0 + 125.0 * w[1] / 65535.0, 0.0, 100.0);
+      } else {
+        env_.shtT = -45.0 + 175.0 * w[0] / 65536.0;
+        env_.shtRh = 100.0 * w[1] / 65536.0;
+      }
       env_.shtOk = true;
     } else {
       env_.shtOk = false;
     }
-    i2cCmd(ADDR_SHTC3, 0xB098);  // sleep
+    if (!sht40_) i2cCmd(ADDR_SHTC3, 0xB098);  // SHTC3 sleep
   }
   if (stcPending_ && now - stcT0_ >= STC31_MEAS_MS) {
     stcPending_ = false;
@@ -166,9 +179,17 @@ void Sensors::pollEnv(uint32_t now) {
     if (env_.bmeOk) { env_.pHpa = p; env_.bmeT = t; env_.bmeRh = h; }
   }
   if (have_.sht && !shtPending_) {
-    i2cCmd(ADDR_SHTC3, 0x3517);
-    delayMicroseconds(300);
-    if (i2cCmd(ADDR_SHTC3, 0x7866)) { shtPending_ = true; shtT0_ = now; }
+    bool ok;
+    if (sht40_) {
+      Wire.beginTransmission(ADDR_SHT40);
+      Wire.write(0xFD);  // measure T and RH, high precision
+      ok = Wire.endTransmission() == 0;
+    } else {
+      i2cCmd(ADDR_SHTC3, 0x3517);
+      delayMicroseconds(300);
+      ok = i2cCmd(ADDR_SHTC3, 0x7866);
+    }
+    if (ok) { shtPending_ = true; shtT0_ = now; }
   }
   if (have_.stc && !stcPending_) {
     // Feed humidity, temperature and pressure compensation, then measure.
