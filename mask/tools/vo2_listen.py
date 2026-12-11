@@ -17,6 +17,12 @@ def show(line, raw):
     line = line.strip()
     if not line:
         return
+    if line.startswith("EV "):
+        line = line[3:]
+        if not raw and '"breath"' in line:
+            return  # one per breath: too chatty, use --raw to see them
+        print(line)
+        return
     if raw or not line.startswith("{"):
         print(line)
         return
@@ -25,17 +31,11 @@ def show(line, raw):
     except ValueError:
         print("?", line)
         return
-    t = m.get("type")
-    if t == "vo2":
-        ok = "OK " if m.get("valid") else "-- "
-        print(f"{ok}VO2 {m['vo2']:5.0f} mL/min {m['vo2kg']:5.1f} mL/kg/min  VE {m['ve']:5.1f}  "
-              f"RER {m['rer']:.2f}  RF {m['rf']:4.1f}  VT {m['vt']:.2f}  "
-              f"FeO2 {m['feo2']*100:5.2f}  FeCO2 {m['feco2']*100:4.2f}  O2 {m['o2mv']:.3f} mV  "
-              f"{m.get('flags', '')}")
-    elif t == "breath":
-        pass  # one per breath: too chatty, use --raw to see them
-    else:
-        print(line)
+    g = lambda k, f: format(m[k], f) if k in m else "--"
+    print(f"[{m.get('st', '?'):6}] VO2 {g('vo2', '5.0f')} mL/min {g('vo2kg', '5.1f')} mL/kg/min  "
+          f"VE {g('ve', '5.1f')}  RER {g('rer', '.2f')}  RF {g('rf', '4.1f')}  VT {g('vt', '.2f')}  "
+          f"FeO2 {g('feo2', '5.2f')} %  FeCO2 {g('feco2', '4.2f')} %  O2 {g('o2mv', '.3f')} mV  "
+          f"{m.get('msg', '')} {m.get('flags', '')}")
 
 
 def main():

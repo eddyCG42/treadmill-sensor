@@ -3,7 +3,8 @@
 Firmware du module de mesure des gaz expirés (option B : chambre de mélange fixée au tapis,
 ESP32 branché en USB au Pi). Il mesure le débit expiré, l'O₂ et le CO₂, détecte les
 respirations et calcule chaque seconde **VE, VO₂, VCO₂, RER**, puis envoie le tout au Pi
-en USB série (une ligne JSON par message, voir [PROTOCOL.md](PROTOCOL.md)).
+en USB série (une ligne JSON par seconde, **protocole v1** du module Pi `treadmill_vo2.py`,
+voir [PROTOCOL.md](PROTOCOL.md)).
 
 - Le calcul VO₂ se fait **dans l'ESP32** : le Pi ne fait que recevoir, enregistrer et afficher.
 - Chaque séance est aussi écrite dans la mémoire flash du module (CSV).
@@ -69,7 +70,9 @@ supporter le câble.
 6. **Débit** (une fois, puis tous les quelques mois) : `cal flow 3` puis au moins 5 coups de
    seringue de 3 L **dans le sens de l'expiration**, à des vitesses variées, puis `cal flow end`.
    Le module rejette les coups à plus de 8 % de la médiane et affiche le coefficient de variation.
-7. Contrôle : en régime stable sur le tapis, la VO₂ doit être proche de l'équation ACSM
+7. **Étanchéité** (`LEAK_TEST` ou `cal leak`) : sortie de la chambre bouchée, souffler doucement
+   jusqu'à gonfler le masque, puis retenir sa respiration 3 s. Détail dans PROTOCOL.md.
+8. Contrôle : en régime stable sur le tapis, la VO₂ doit être proche de l'équation ACSM
    (le Pi la calcule avec ta vitesse et ta pente).
 
 Les calibrations sont gardées en mémoire (NVS) et survivent aux redémarrages et aux mises à jour.
@@ -113,4 +116,5 @@ et les enregistrements à télécharger en CSV.
 ```bash
 make -C mask/test            # calculs : 50 vérifications (Venturi, O2, Haldane, chaîne complète simulée)
 make -C mask/test mockcheck  # compile tout le croquis contre des en-têtes Arduino simulés
+/tmp/vo2_mock json           # deux messages v1 d'exemple, à passer à parse_message() du Pi
 ```

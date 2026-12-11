@@ -37,6 +37,8 @@ class Sensors {
   // Non-blocking environment cycle: call often, it advances a small state
   // machine (BME280 read, SHTC3 trigger/read, STC31 compensation/trigger/read).
   void pollEnv(uint32_t nowMs);
+  // Direct BME280 pressure read (leak test, 10 Hz). False if no BME280.
+  bool readPressureNow(double* hPa);
   const EnvReadings& env() const { return env_; }
 
   // Retry missing sensors (hot-plug of the chamber cable).

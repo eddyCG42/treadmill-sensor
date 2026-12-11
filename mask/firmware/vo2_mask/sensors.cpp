@@ -121,6 +121,14 @@ void Sensors::rescan(bool co2Enabled) {
   if (!co2Enabled) have_.stc = false;
 }
 
+bool Sensors::readPressureNow(double* hPa) {
+  if (!have_.bme) return false;
+  double p = bme.readPressure() / 100.0;
+  if (!(p > 500 && p < 1200)) return false;
+  *hPa = p;
+  return true;
+}
+
 void Sensors::pollEnv(uint32_t now) {
   // Finish pending conversions
   if (shtPending_ && now - shtT0_ >= SHTC3_MEAS_MS) {

@@ -27,6 +27,9 @@ struct Snapshot {
   double flowLps = 0;      // last-second mean flow (measured conditions)
   uint32_t breaths = 0;    // total since boot
   int gasDelayS = 0;       // delay used to pair gas with flow
+  int leak = -1;           // last seal test: -1 none, 0 leaking, 1 sealed
+  char st[8] = "warmup";   // protocol v1 state
+  char msg[64] = "";
   uint32_t flags = 0;
 };
 

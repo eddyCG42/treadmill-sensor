@@ -43,7 +43,7 @@ static QueueHandle_t eventQ;        // EventMsg, sensor task -> loop
 
 struct EventMsg { char text[240]; };
 
-enum CalMode { CAL_NONE, CAL_ZERO, CAL_O2, CAL_CO2, CAL_FLOW };
+enum CalMode { CAL_NONE, CAL_ZERO, CAL_O2, CAL_CO2, CAL_FLOW, CAL_LEAK };
 static CalMode calMode = CAL_NONE;
 static bool calAuto = false;        // automatic (boot) calibration: quieter, stricter
 static uint32_t calT0 = 0;
@@ -51,6 +51,13 @@ static double calSum = 0, calSum2 = 0, calP = 0, calT = 0, calRh = 0, calRef = 0
 static int calN = 0;
 static bool calBreathSeen = false;
 static double flowSyringeL = 3.0;
+
+// Leak test (positive pressure, chamber outlet capped): see leakStep()
+enum LeakPhase { LK_BASE, LK_WAIT_RISE, LK_RISING, LK_HOLD };
+static LeakPhase leakPhase = LK_BASE;
+static double lkP0 = 0, lkP1 = 0, lkMax = 0;
+static uint32_t lkT = 0;
+static int lastLeakResult = -1;     // -1 never tested, 0 leaking, 1 sealed
 
 static volatile bool saveRequested = false;
 static volatile bool peakResetRequested = false;
@@ -63,11 +70,14 @@ static int recentHead = 0;
 static uint32_t lastPiContactMs = 0;
 
 // ---------------- helpers ----------------
+// Auxiliary messages (breath, cal, session, mark) are sent as `EV {json}` so a
+// protocol-v1 reader, which only parses lines starting with '{', skips them.
 static void pushEvent(const char* fmt, ...) {
   EventMsg m;
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(m.text, sizeof m.text, fmt, ap);
+  strcpy(m.text, "EV ");
+  vsnprintf(m.text + 3, sizeof m.text - 3, fmt, ap);
   va_end(ap);
   xQueueSend(eventQ, &m, 0);
 }
@@ -113,6 +123,46 @@ static void calBegin(CalMode m, bool automatic, double ref = 0) {
   calN = 0;
   calRef = ref;
   calBreathSeen = false;
+  leakPhase = LK_BASE;
+  lkP0 = lkP1 = lkMax = 0;
+  lkT = calT0;
+}
+
+// Positive-pressure seal check, called at 10 Hz with the chamber pressure.
+// The user caps the chamber outlet, breathes out gently until the mask
+// pressurises (> 1.5 hPa), then holds the breath with the glottis closed.
+// Mask + tube + chamber are then a closed volume: the pressure must hold.
+static void leakStep(uint32_t now, double p) {
+  char msg[120];
+  uint32_t el = now - calT0;
+  switch (leakPhase) {
+    case LK_BASE:
+      calSum += p;
+      calN++;
+      if (el >= 1000) { lkP0 = calSum / calN; leakPhase = LK_WAIT_RISE; }
+      return;
+    case LK_WAIT_RISE:
+      if (p - lkP0 > 1.5) { leakPhase = LK_RISING; lkT = now; lkMax = p; return; }
+      if (el > 20000) {
+        lastLeakResult = -1;
+        calFinish(false, "leak", "no pressure rise: cap the chamber outlet, then breathe out gently");
+      }
+      return;
+    case LK_RISING:  // wait until the pressure stops climbing (breath held)
+      if (p > lkMax) { lkMax = p; lkT = now; }
+      if (now - lkT >= 700) { lkP1 = p; lkT = now; leakPhase = LK_HOLD; }
+      if (el > 30000) calFinish(false, "leak", "pressure kept rising: stop pushing and hold the breath");
+      return;
+    case LK_HOLD:
+      if (now - lkT < 3000) return;
+      double hold = (p - lkP0) / (lkP1 - lkP0);
+      bool sealed = hold >= 0.75;
+      lastLeakResult = sealed ? 1 : 0;
+      snprintf(msg, sizeof msg, "%s: %.1f hPa held at %.0f %% after 3 s", sealed ? "sealed" : "LEAK",
+               lkP1 - lkP0, 100.0 * hold);
+      calFinish(sealed, "leak", msg);
+      return;
+  }
 }
 
 // Per-second calibration steps (sensor task, coreMux held)
@@ -156,9 +206,48 @@ static void calStepSecond(uint32_t now, double o2mv, bool o2ok, const EnvReading
     snprintf(msg, sizeof msg, "read %.3f %%, reference %.3f %%, offset %.3f %%", calSum / calN, calRef, off);
     return calFinish(true, "co2", msg);
   }
+  if (calMode == CAL_LEAK && !sensors.present().bme) {
+    return calFinish(false, "leak", "no BME280: leak test needs the chamber pressure");
+  }
   if (calMode == CAL_FLOW && el > 300000) {
     return calFinish(false, "flow", "timeout (5 min): send `cal flow end` after the strokes");
   }
+}
+
+// Protocol v1 state: warmup | cal | ok | leak | err, with a short French text.
+static void setStatus(Snapshot& s, uint32_t now, bool o2cal, bool o2ok, bool dpErr) {
+  const char* st = "ok";
+  const char* msg = "";
+  char buf[64];
+  if (calMode != CAL_NONE) {
+    st = "cal";
+    switch (calMode) {
+      case CAL_ZERO: msg = "Zéro débit : air immobile"; break;
+      case CAL_O2: msg = "Calibration O2 à l'air ambiant"; break;
+      case CAL_CO2: msg = "Calibration CO2 à l'air extérieur"; break;
+      case CAL_FLOW:
+        snprintf(buf, sizeof buf, "Seringue : %d coups", syringe.strokes());
+        msg = buf;
+        break;
+      case CAL_LEAK:
+        msg = leakPhase <= LK_WAIT_RISE ? "Bouche la sortie, souffle doucement"
+                                        : "Retiens ta respiration 3 s";
+        break;
+      default: break;
+    }
+  } else if (!sensors.present().sdp || dpErr) {
+    st = "err"; msg = "Capteur de débit absent";
+  } else if (!o2ok) {
+    st = "err"; msg = "Cellule O2 absente";
+  } else if (!o2cal) {
+    st = "warmup"; msg = "O2 non calibré : lancer CAL_O2";
+  } else if (now < 30000) {
+    st = "warmup"; msg = "Démarrage";
+  } else if (lastLeakResult == 0) {
+    st = "leak"; msg = "Test d'étanchéité échoué";
+  }
+  strlcpy(s.st, st, sizeof s.st);
+  strlcpy(s.msg, msg, sizeof s.msg);
 }
 
 // ---------------- sensor task ----------------
@@ -185,6 +274,12 @@ static void sensorTask(void*) {
       lastO2 = now;
       double mv;
       if (sensors.readO2mV(&mv)) { o2Sum += mv; nO2++; }
+      if (calMode == CAL_LEAK) {
+        double p;
+        xSemaphoreTake(coreMux, portMAX_DELAY);
+        if (calMode == CAL_LEAK && sensors.readPressureNow(&p)) leakStep(now, p);
+        xSemaphoreGive(coreMux);
+      }
     }
     if (now - lastRescan > 10000) {  // chamber cable re-plugged?
       lastRescan = now;
@@ -295,6 +390,8 @@ static void sensorTask(void*) {
       if (calMode != CAL_NONE) fl |= F_CAL;
       s.flags = fl;
       s.gasDelayS = delayNow;
+      s.leak = lastLeakResult;
+      setStatus(s, now, oc.valid(), o2ok, errSec);
 
       if (calMode != CAL_NONE) calStepSecond(now, o2mv, o2ok, env, co2ok, co2DryRaw);
       xSemaphoreGive(coreMux);
@@ -318,27 +415,65 @@ void flagsText(uint32_t f, String& out) {
     if (f & (1u << i)) { if (out.length()) out += '|'; out += names[i]; }
 }
 
+// Protocol v1 (see mask/PROTOCOL.md and dashboard/treadmill_vo2.py):
+// `v`, `st`, `msg`, `ve`, `vo2`, `vco2`, `rer`, `feo2` (%), `feco2` (%), `rf`, `vt`,
+// `leak`; gas values only when meaningful. Extra keys are ignored by the Pi.
+static void jnum(String& o, const char* k, double v, int dec) {
+  char b[48];
+  snprintf(b, sizeof b, ",\"%s\":%.*f", k, dec, v);
+  o += b;
+}
+
 void snapshotJson(const Snapshot& s, String& out) {
-  char buf[900];
-  String fl;
-  flagsText(s.flags, fl);
   const vo2::WindowResult& w = s.w30;
   double kg = S.massKg > 0 ? S.massKg : 70;
-  snprintf(buf, sizeof buf,
-           "{\"type\":\"vo2\",\"seq\":%lu,\"ms\":%lu,\"sess\":%d,\"sess_s\":%lu,\"valid\":%d,"
-           "\"win\":%d,\"ve\":%.2f,\"vt\":%.3f,\"rf\":%.1f,\"feo2\":%.5f,\"feco2\":%.5f,"
-           "\"vo2\":%.0f,\"vco2\":%.0f,\"rer\":%.3f,\"vo2kg\":%.2f,\"veq_o2\":%.2f,\"veq_co2\":%.2f,"
-           "\"vo2_15\":%.0f,\"ve_15\":%.2f,\"rer_15\":%.3f,"
-           "\"peak_vo2\":%.0f,\"peak_vo2kg\":%.2f,\"peak_rer\":%.3f,"
-           "\"p\":%.1f,\"t\":%.2f,\"rh\":%.1f,\"o2mv\":%.4f,\"feo2_now\":%.5f,\"feco2_now\":%.5f,"
-           "\"flow\":%.3f,\"breaths\":%lu,\"mass\":%.1f,\"gas_delay\":%d,\"flags\":\"%s\"}",
-           (unsigned long)s.seq, (unsigned long)s.ms, s.session ? 1 : 0, (unsigned long)s.sessionS,
-           w.valid ? 1 : 0, w.seconds, w.veBtps, w.vtBtps, w.rf, w.feo2, w.feco2, w.gx.vo2,
-           w.gx.vco2, w.gx.rer, w.gx.vo2 / kg, w.veqO2, w.veqCO2, s.w15.gx.vo2, s.w15.veBtps,
-           s.w15.gx.rer, s.peak.vo2, s.peak.vo2 / kg, s.peak.rer, s.env.pHpa, s.env.gasT(),
-           s.env.gasRh(), s.o2mv, s.feo2Now, s.feco2Now, s.flowLps, (unsigned long)s.breaths,
-           kg, s.gasDelayS, fl.c_str());
-  out = buf;
+  bool co2 = !(s.flags & F_NO_CO2);
+  bool ok = w.valid;
+  String fl;
+  flagsText(s.flags, fl);
+  out.reserve(900);
+  out = "{\"v\":1";
+  jnum(out, "seq", s.seq, 0);
+  out += ",\"st\":\"" + String(s.st) + "\",\"msg\":\"" + String(s.msg) + "\"";
+  if (s.leak >= 0) out += s.leak ? ",\"leak\":true" : ",\"leak\":false";
+  if (w.seconds > 0) {
+    jnum(out, "ve", w.veBtps, 1);
+    jnum(out, "rf", w.rf, 1);
+    jnum(out, "vt", w.vtBtps, 2);
+  }
+  if (!(s.flags & F_O2_UNCAL) && w.feo2 > 0) jnum(out, "feo2", w.feo2 * 100.0, 2);
+  if (co2) jnum(out, "feco2", w.feco2 * 100.0, 2);
+  if (ok) {
+    jnum(out, "vo2", w.gx.vo2, 0);
+    jnum(out, "vo2kg", w.gx.vo2 / kg, 1);
+    jnum(out, "veq_o2", w.veqO2, 1);
+    jnum(out, "vo2_15", s.w15.gx.vo2, 0);
+    jnum(out, "ve_15", s.w15.veBtps, 1);
+    if (s.peak.vo2 > 0) { jnum(out, "peak_vo2", s.peak.vo2, 0); jnum(out, "peak_vo2kg", s.peak.vo2 / kg, 1); }
+    if (co2) {
+      jnum(out, "vco2", w.gx.vco2, 0);
+      jnum(out, "rer", w.gx.rer, 2);
+      jnum(out, "veq_co2", w.veqCO2, 1);
+      jnum(out, "rer_15", s.w15.gx.rer, 2);
+      if (s.peak.vo2 > 0) jnum(out, "peak_rer", s.peak.rer, 2);
+    }
+  }
+  jnum(out, "ms", s.ms, 0);
+  jnum(out, "valid", ok ? 1 : 0, 0);
+  jnum(out, "win", w.seconds, 0);
+  jnum(out, "sess", s.session ? 1 : 0, 0);
+  jnum(out, "sess_s", s.sessionS, 0);
+  jnum(out, "p", s.env.pHpa, 1);
+  jnum(out, "t", s.env.gasT(), 1);
+  jnum(out, "rh", s.env.gasRh(), 0);
+  jnum(out, "o2mv", s.o2mv, 4);
+  if (!(s.flags & F_O2_UNCAL)) jnum(out, "feo2_now", s.feo2Now * 100.0, 2);
+  if (co2) jnum(out, "feco2_now", s.feco2Now * 100.0, 2);
+  jnum(out, "flow", s.flowLps, 3);
+  jnum(out, "breaths", s.breaths, 0);
+  jnum(out, "mass", kg, 1);
+  jnum(out, "gas_delay", s.gasDelayS, 0);
+  out += ",\"flags\":\"" + fl + "\"}";
 }
 
 static String csvRow(const Snapshot& s) {
@@ -367,7 +502,7 @@ static void sessionStart(const char* why) {
   String name;
   uint32_t epoch = epochAtBoot ? epochAtBoot + millis() / 1000 : 0;
   bool ok = logStart(epoch, name);
-  emitLine(String("{\"type\":\"session\",\"event\":\"start\",\"why\":\"") + why +
+  emitLine(String("EV {\"type\":\"session\",\"event\":\"start\",\"why\":\"") + why +
            "\",\"file\":\"" + (ok ? name : String("")) + "\"}");
 }
 
@@ -383,7 +518,7 @@ static void sessionStop(const char* why) {
   char buf[260];
   double kg = S.massKg > 0 ? S.massKg : 70;
   snprintf(buf, sizeof buf,
-           "{\"type\":\"session\",\"event\":\"stop\",\"why\":\"%s\",\"file\":\"%s\",\"dur_s\":%lu,"
+           "EV {\"type\":\"session\",\"event\":\"stop\",\"why\":\"%s\",\"file\":\"%s\",\"dur_s\":%lu,"
            "\"peak_vo2\":%.0f,\"peak_vo2kg\":%.2f,\"peak_rer\":%.3f,\"peak_ve\":%.1f}",
            why, name.c_str(), (unsigned long)((millis() - sessionStartMs) / 1000), s.peak.vo2,
            s.peak.vo2 / kg, s.peak.rer, s.peak.ve);
@@ -432,6 +567,8 @@ static void printHelp(Print& o) {
   o.println(F("  cal co2 [ref_pct]     CO2 in outdoor air, default 0.04 % (15 s)"));
   o.println(F("  cal flow <litres>     start syringe calibration, then 5+ strokes"));
   o.println(F("  cal flow end|cancel   compute / abort syringe calibration"));
+  o.println(F("  cal leak | LEAK_TEST  seal test: cap chamber outlet, puff, hold breath"));
+  o.println(F("  CAL_O2 | PING         protocol v1 aliases (Pi dashboard)"));
   o.println(F("  start | stop          start / stop a recorded session"));
   o.println(F("  mark [text]           put a marker in the stream and log"));
   o.println(F("  sessions | rm <file>  list / delete flash logs"));
@@ -466,6 +603,10 @@ void processCommand(const String& lineIn, Print& o) {
   cmd.toLowerCase();
   arg.trim();
 
+  // Protocol v1 commands from treadmill_vo2.py
+  if (cmd == "cal_o2") return processCommand("cal o2", o);
+  if (cmd == "leak_test") return processCommand("cal leak", o);
+  if (cmd == "ping") { o.printf("$PONG,%s\n", FW_VERSION); return; }
   if (cmd == "help" || cmd == "?") return printHelp(o);
   if (cmd == "hello") { o.printf("$HELLO,%s\n", FW_VERSION); return; }
   if (cmd == "status") return printStatus(o);
@@ -528,6 +669,9 @@ void processCommand(const String& lineIn, Print& o) {
     } else if (what == "zero") {
       calBegin(CAL_ZERO, false);
       reply = "[OK] zero: keep the air still for 3 s";
+    } else if (what == "leak") {
+      calBegin(CAL_LEAK, false);
+      reply = "[OK] leak: cap the chamber outlet, breathe out gently, then hold your breath";
     } else if (what == "o2") {
       calBegin(CAL_O2, false);
       reply = "[OK] o2: ambient air for 10 s, no breathing into the mask";
@@ -555,7 +699,7 @@ void processCommand(const String& lineIn, Print& o) {
   if (cmd == "mark") {
     String t = arg;
     t.replace("\"", "'");
-    emitLine(String("{\"type\":\"mark\",\"ms\":") + millis() + ",\"text\":\"" + t + "\"}");
+    emitLine(String("EV {\"type\":\"mark\",\"ms\":") + millis() + ",\"text\":\"" + t + "\"}");
     if (sessionOn) logRow(String("# mark ") + millis() + " " + t);
     o.println(F("[OK] mark"));
     return;
