@@ -1075,6 +1075,7 @@ class App:
         """
         raw = self._sensor_snapshot()
         cmds: list[str] = []
+        cmds_mask: list[str] = []
         with self._lock:
             if time.time() - raw.get("last_update", 0.0) > SENSOR_STALE_AFTER_S:
                 raw = {**raw, "speed_kmh": 0.0, "speed_ms": 0.0, "cadence": 0}
@@ -1152,6 +1153,10 @@ class App:
                                 vo2=vo2, stage=proto["stage"] if proto else 0)
                 if vo2.get("connected") and vo2.get("vo2", 0) > 0:
                     self._vo2_rows += 1
+                if proto and proto["stage"] != getattr(self, "_vo2_last_stage", -1):
+                    self._vo2_last_stage = proto["stage"]
+                    if proto["stage"] > 0:
+                        cmds_mask.append(f"mark palier {proto['stage']} {proto['target_kmh']:.1f} km/h")
                 self._tick_vo2_alert(vo2, speed, inclin)
                 delta = distance - self.prev_distance
                 self.prev_distance = distance
@@ -1174,6 +1179,8 @@ class App:
 
         for c in cmds:
             send_command(c)
+        for c in cmds_mask:
+            self._mask_cmd(c)
 
     def snapshot(self, raw: dict) -> dict:
         """Read-only view for /api/state. No side effects — see tick()."""
@@ -1397,6 +1404,7 @@ class App:
                     changed = True
             if changed:
                 self._persist_cfg()
+                self._mask_cmd(f"mass {self.cfg['body_mass_kg']:.1f}")
                 LOGGER.info("Profile from Nolio: %s kg, HRmax %s, HRrest %s",
                             self.cfg["body_mass_kg"], self.cfg["hr_max"], self.cfg["hr_rest"])
             if prof:
@@ -1533,8 +1541,12 @@ class App:
         self._vo2_low_since = 0.0
         self._vo2_alert = ""
         self._run_started_wall = datetime.now()
+        self._vo2_last_stage = -1
         self.logger.start()
         self.screen = self.SCREEN_RUN
+        self._mask_cmd("start")
+        if self.vo2_kind == "test":
+            self._mask_cmd("mark test progressif")
 
     def _reset_session(self) -> None:
         self.screen = self.SCREEN_IDLE
@@ -1614,7 +1626,13 @@ class App:
         if self.screen == self.SCREEN_PAUSED:
             self.screen = self.SCREEN_SAVE
 
+    def _mask_cmd(self, cmd: str) -> None:
+        """Best effort: the mask keeps its own copy; never block on it."""
+        if vo2_link and get_vo2().get("connected"):
+            vo2_link.send_command(cmd)
+
     def cmd_save(self, args):
+        self._mask_cmd("stop")
         csv_path = self.logger.filepath
         had_vo2 = self._vo2_rows >= 60
         kind, started = self.vo2_kind, self._run_started_wall
@@ -1625,6 +1643,7 @@ class App:
             self._vo2_analyse_async(csv_path, kind, started)
 
     def cmd_discard(self, args):
+        self._mask_cmd("stop")
         self.logger.discard()
         self._reset_session()
         self.vo2_kind = None
@@ -1783,8 +1802,10 @@ class App:
         self._note("Calibration O2 à l'air ambiant…" if ok else "Masque VO2 non connecté")
 
     def cmd_vo2_leak_test(self, args):
+        # Positive-pressure test: the flow sensor only sees expiration.
         ok = bool(vo2_link and vo2_link.send_command("LEAK_TEST"))
-        self._note("Bouche les entrées d'air et inspire 5 s" if ok else "Masque VO2 non connecté")
+        self._note("Bouche la sortie de la chambre, souffle doucement puis retiens 3 s"
+                   if ok else "Masque VO2 non connecté")
 
     def cmd_vo2_result_seen(self, args):
         self.vo2_result_seen = True
@@ -2086,6 +2107,8 @@ def main() -> None:
     # Let the detector read its tunables live from the running config (so a
     # config edit retunes cadence with no restart, no re-flash).
     cadence_detector.bind(lambda: APP.cfg)
+    if vo2_link:
+        vo2_link.mass_provider = lambda: APP.cfg.get("body_mass_kg", 0.0)
 
     threading.Thread(target=serial_thread_fn, daemon=True).start()
 

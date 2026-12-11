@@ -13,7 +13,7 @@ Transport (same message format either way, one JSON object per line):
     into the Pi): newline-terminated JSON lines on the first Espressif CDC
     port (VID 0x303A). Commands are written back as lines.
   * UDP on the LAN, off unless `vo2_udp_port` > 0 in the config (kept for a
-    Wi-Fi module later). Replies go back to the sender's address.
+    Wi-Fi module later). Commands go to the sender's IP, port 5008.
 
 Message, protocol v1 (unknown keys ignored, every value optional but `v`):
 
@@ -31,13 +31,18 @@ Message, protocol v1 (unknown keys ignored, every value optional but `v`):
    "msg":  "",     # short human text for st=err/leak/cal
    "leak": null}   # last leak-test result: true = sealed, false = leaking
 
-Commands sent to the mask (plain text): `CAL_O2`, `LEAK_TEST`, `PING`.
+Commands sent to the mask (plain text, see mask/PROTOCOL.md): `CAL_O2`,
+`LEAK_TEST`, `PING` (every 10 s: without it the mask starts its stand-alone
+Wi-Fi after 60 s), `time <epoch>` and `mass <kg>` on connect, and
+`start` / `stop` / `mark <text>` for the mask's own recording.
+Lines that are not JSON (`EV {...}` events, `$PONG`) are ignored.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import logging
 import math
 import socket
@@ -66,7 +71,13 @@ FIELD_RANGES = {
     "bat": (0.0, 100.0),
 }
 STATES = {"warmup", "cal", "ok", "leak", "err"}
-COMMANDS = {"CAL_O2", "LEAK_TEST", "PING"}
+# Commands the firmware accepts (mask/PROTOCOL.md). Anything else is refused
+# here so a bad string can never reach the mask.
+COMMAND_RE = re.compile(
+    r"^(CAL_O2|LEAK_TEST|PING|start|stop|time \d{9,11}|mass \d{2,3}(\.\d)?"
+    r"|mark [\w .,/:%+\-]{0,40})$")
+MASK_UDP_CMD_PORT = 5008   # the mask listens for commands here (not the source port)
+KEEPALIVE_S = 10.0   # firmware starts its stand-alone Wi-Fi after 60 s without a command
 
 
 def parse_message(payload: bytes | str) -> Optional[dict[str, Any]]:
@@ -119,6 +130,7 @@ class Vo2Link:
         self._serial_lock = threading.Lock()
         self.packets = 0
         self.rejected = 0
+        self.mass_provider: Callable[[], float] = lambda: 0.0
 
     # ---------------------------------------------------------------- input
     def feed(self, payload: bytes | str, transport: str,
@@ -171,7 +183,7 @@ class Vo2Link:
 
     # ------------------------------------------------------------- commands
     def send_command(self, cmd: str) -> bool:
-        if cmd not in COMMANDS:
+        if not COMMAND_RE.fullmatch(cmd):
             return False
         line = (cmd + "\n").encode("ascii")
         with self._lock:
@@ -189,7 +201,7 @@ class Vo2Link:
                     return False
         if transport == "udp" and sock is not None and peer is not None:
             try:
-                sock.sendto(line, peer)
+                sock.sendto(line, (peer[0], MASK_UDP_CMD_PORT))
                 return True
             except OSError:
                 LOGGER.warning("VO2 UDP send failed", exc_info=True)
@@ -239,8 +251,13 @@ class Vo2Link:
                 with self._serial_lock:
                     self._serial = sp
                 LOGGER.info("VO2 mask: serial on %s", port)
+                self._hello(sp)
+                last_ping = time.monotonic()
                 buf = b""
                 while True:
+                    if time.monotonic() - last_ping >= KEEPALIVE_S:
+                        self._write(sp, "PING")
+                        last_ping = time.monotonic()
                     chunk = sp.read(sp.in_waiting or 1)
                     if not chunk:
                         continue
@@ -262,6 +279,20 @@ class Vo2Link:
                     pass
                 self._serial = None
             time.sleep(2)
+
+
+    def _write(self, sp, cmd: str) -> None:
+        with self._serial_lock:
+            sp.write((cmd + "\n").encode("ascii"))
+
+    def _hello(self, sp) -> None:
+        """On every (re)connect: clock and body mass for the mask's own files."""
+        self._write(sp, "PING")
+        if time.time() > 1700000000:            # NTP synced
+            self._write(sp, f"time {int(time.time())}")
+        mass = self.mass_provider()
+        if 30.0 <= mass <= 200.0:
+            self._write(sp, f"mass {mass:.1f}")
 
 
 def lan_only(ip: str) -> bool:

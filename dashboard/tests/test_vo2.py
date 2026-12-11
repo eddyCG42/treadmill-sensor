@@ -63,6 +63,23 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(g["connected"])
         self.assertAlmostEqual(g["vo2_s"], 3100)
         self.assertFalse(lk.send_command("REBOOT"))
+        self.assertFalse(lk.send_command("mass 83.7\nCAL_O2"))
+
+    def test_hello_on_connect(self):
+        class FakePort:
+            def __init__(self):
+                self.out = []
+            def write(self, b):
+                self.out.append(b.decode())
+        lk = link.Vo2Link()
+        lk.mass_provider = lambda: 83.7
+        sp = FakePort()
+        lk._hello(sp)
+        self.assertEqual(sp.out[0], "PING\n")
+        self.assertIn("mass 83.7\n", sp.out)
+        self.assertTrue(any(x.startswith("time ") for x in sp.out))
+        # Non-JSON lines from the firmware (events, pong) are ignored.
+        self.assertIsNone(link.parse_message(b'EV {"type":"mark"}'))
 
 
 class AnalysisTests(unittest.TestCase):
