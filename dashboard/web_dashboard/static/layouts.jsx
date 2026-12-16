@@ -70,13 +70,16 @@ function StatusBar({ state, data = {} }) {
 // pace / cadence / incline below. In-run adjusters removed — during a run
 // you only watch. Cadence is shown in FULL steps/min: the same number Garmin
 // displays (the BLE RSC byte travels halved and Garmin doubles it back).
-function CockpitLayout({ session }) {
+function CockpitLayout({ session, vo2 = null }) {
   const dist = fmtDist(session.distance);
+  // VO2 strip only while the mask talks or a graded test runs; the hero row
+  // gives up 32 px so the strip fits the 480 px panel.
+  const showVo2 = !!(vo2 && (vo2.connected || vo2.protocol));
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: 12, paddingTop: 10, flex: 1 }}>
       {/* Top row — hero metrics. Distance trimmed a touch to give TEMPS more
          room (HH:MM:SS was cramped); HR column width unchanged. */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1.2fr 1fr', gap: 10, height: 150 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1.2fr 1fr', gap: 10, height: showVo2 ? 118 : 150 }}>
         <Panel style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', minWidth: 0 }}>
           <Label color={TOKENS.textDim}>DISTANCE</Label>
           <div style={{ flex: 1, display: 'flex', alignItems: 'center' }}>
@@ -127,6 +130,8 @@ function CockpitLayout({ session }) {
           </div>
         </Panel>
       </div>
+
+      {showVo2 && <Vo2Strip vo2={vo2} />}
 
       {/* Bottom row — read-only pace / cadence / incline (monitor only) */}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10, flex: 1 }}>
