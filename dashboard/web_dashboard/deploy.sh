@@ -231,6 +231,17 @@ systemctl --user daemon-reload || true
 systemctl --user enable --now treadmill-kiosk.service || true
 echo "  $KIOSK_USER_UNIT_DST installed + enabled"
 
+# Recent Pi OS images (seen 2026-12) never activate graphical-session.target
+# under labwc, so the enabled unit stays dead after a reboot. labwc runs this
+# autostart file once its Wayland display is up. Starting an already-running
+# unit is a no-op, so both triggers can coexist.
+LABWC_AUTOSTART="$HOME_DIR/.config/labwc/autostart"
+mkdir -p "$(dirname "$LABWC_AUTOSTART")"
+if ! grep -qs "treadmill-kiosk.service" "$LABWC_AUTOSTART"; then
+  echo "systemctl --user start treadmill-kiosk.service &" >> "$LABWC_AUTOSTART"
+  echo "  kiosk start added to $LABWC_AUTOSTART"
+fi
+
 # Linger ensures the user systemd manager keeps the kiosk running across
 # logout (it's a kiosk — no real "logout" should happen, but this also
 # unblocks `systemctl --user enable` if no graphical session is active yet
